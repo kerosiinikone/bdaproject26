@@ -17,7 +17,7 @@ if (!require(tidyr)) {
   library(tidyr)
 }
 
-if(!require(bayesplot)){
+if (!require(bayesplot)){
   library(bayesplot)
 }
 
@@ -31,6 +31,11 @@ if (!require(priorsense)) {
   
 }
 library(loo)
+
+if (!require(marginaleffects)) {
+  install.packages("marginaleffects") 
+  library(marginaleffects)
+}
 
 
 pulse <- readRDS(file.path("data", "processed", "pulse.rds"))
@@ -53,7 +58,6 @@ dat <- pulse %>%
     living   = relevel(factor(living), ref = "family"),
     region   = factor(region)
   )
-
 
 nrow(dat)
 
@@ -102,15 +106,20 @@ m2 <- fit_opts(low3 ~ gender + age + econ_f + edu + language + living +
 # m3: m2 with smooth age and monotonic income instead of dummies
 m3 <- fit_opts(low3 ~ gender + s(age_num) + mo(econ) + edu + language + living +
                  (1 | region), pr_full, "m3")
-# m3 <- fit_opts(low3 ~ age + mo(econ) + edu, pr_mo)
-# m4 <- fit_opts(low3 ~ s(age_num) + econ5 + edu,   pr_s)
-# m5 <- fit_opts(low3 ~ s(age_num) + mo(econ) + edu + (1 | region),
-#                pr_full)
-# # motivate this -> varying econ slope and intercept?
-# m6 <- fit_opts(low3 ~ age + mo(econ) + edu + (1 + mo(econ) | region),
+
+# TEST m4 -> assume interactions with AGE (cont.) and ECON STATUS
+# OWN PRIORS
+# does the economic -> trust effect vary with age?
+# prior(normal(0, 0.5), class = "b", coef = "moecon1:age_num"),
+m4 <- fit_opts(low3 ~ gender + edu + language + living + age_num * mo(econ) +
+                 (1 | region), pr_full, "m4")
+# COULD BE TESTED ALSO?
+# ADD A PRIOR!
+# motivate this -> varying econ slope and intercept?
+# m5 <- fit_opts(low3 ~ gender + age + mo(econ) + edu + language + living + (1 + mo(econ) | region),
 #                pr_mo_re)
 
-#Convergence: R-hat, ESS, divergences for every model --------------------
+# Convergence: R-hat, ESS, divergences for every model --------------------
 conv_check <- function(fit) {
   s  <- summarise_draws(as_draws_df(fit), default_convergence_measures())
   np <- nuts_params(fit)
@@ -122,8 +131,6 @@ conv_check <- function(fit) {
 conv <- rbind(m1 = conv_check(m1), m2 = conv_check(m2), m3 = conv_check(m3))
 conv
 write.csv(conv, here::here("output", "convergence.csv"))
-
-
 
 # did the chains convergence, do they need to be tuned?
 # non-centered param -> for HMC convergence if necessary?
@@ -139,11 +146,15 @@ for (name in names(fits)) {
   res_dir <- here::here("output", name)
   dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
 
+  # KEEP THIS -> use for modeling interpretations
+  
   # predicted probability of low trust by each covariate (others at reference)
   p_cond <- plot(conditional_effects(fit), ask = FALSE, plot = FALSE)
   ggplot2::ggsave(file.path(res_dir, "coef_conditional.png"),
                   patchwork::wrap_plots(p_cond), width = 9, height = 6, dpi = 150)
 
+  # KEEP THIS ALSO?
+  
   # coefficients on the log-odds scale; b_ = dummies, bsp_ = monotonic, bs_ = spline
   p_int <- mcmc_plot(fit, variable = "^(b_|bsp_|bs_)", regex = TRUE,
                      type = "intervals", prob_outer = 0.95)
@@ -205,6 +216,8 @@ for (name in names(fits)) {
   p_reg <- ppc_stat_grouped(dat$low3, yrep_loo, group = dat$region, stat = "mean")
   ggplot2::ggsave(file.path(res_dir, "ppc_region.png"), p_reg,
                   width = 11, height = 7, dpi = 150)
+  
+  # GOOD but should it use another metric (lectures)?
 }
 
 # PSIS_LOO -> elpd score and uncertainty
@@ -236,6 +249,8 @@ practical <- sapply(names(all_fits), function(name) {
 round(t(practical), 3)
 mean(y == 0)                             # accuracy of always guessing "not low trust"
 
+# Output
+# NOTE: in most cases the default test statistic 'mean' is too weak to detect anything of interest.
 
 # PRIOR PREDICTIVE CHECKS -> group by underlying variable?
 # (note: this is prior SENSITIVITY via power-scaling, not a prior predictive check)

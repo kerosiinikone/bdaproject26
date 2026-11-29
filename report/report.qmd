@@ -71,56 +71,225 @@ library(priorsense)
 library(tidyverse)
 options(brms.backend = "cmdstanr", mc.cores = 4)
 fit_dir <- here::here("output", "fits")
-res_m1  <- here::here("output", "m1")   # saved artifacts from R/04_model_fitting.R
+res_m1  <- here::here("output", "m1")
 theme_set(bayesplot::theme_default())
 ```
 
 # Introduction
 
-Motivation and the main modelling idea. An illustrative figure helps.
+Foster & Frieden (2017) claim, that Europeans’ confidence in political institutions has dropped significantly since the Euro-crisis in 2009. Their article also claims that the trust is tied to citizens’ income and occupational and educational backgrounds. The study finds out that people with higher education and skills are more likely to trust the government. 
+In this project, we investigate the Finland’s citizens’ trust in Finnish political institutions. We are particularly interested about the socioeconomical factors that cause lower trust in the Finnish government. 
+The study is conducted using the FSD3991 Citizen’s Pulse (Kansalaispulssi) of 1/2025 [lähde]. The Citizen’s Pulse is a survey dedicated for Finnish citizens aged between 15–74. The survey aims to find out Finnish people’s opinions about relevant topics and confidence towards public institutions. 
 
 ## Problem Formulation
 
-The problem.
+The research question of the project is the following: What share of Finns aged 15–74 have very low trust in the government, how does it vary by region and household economic situation, and how precisely can each of these shares be estimated? We approach the problem as a regression problem with an binary outcome. The target variable is binary, y_i∈{0,1}. 
+The goal of the project is to infer the posterior distribution of model parameters given the survey data using the Bayesian framework. The project focuses on the uncertainty of the low-trust tail.
 
 # Data
 
-Source, how it was collected and preprocessed, and whether it has been analysed
-online before (cite it and explain how this analysis differs).
-
-Show graphics, present the original and transformed features, their attributes, etc.
-
 ```{r}
-#| label: data
-#| eval: false
-d <- read_csv(here::here("data", "processed", "data.csv"))
+#| label: data-setup
+d <- readRDS(here::here("data", "processed", "pulse.rds"))   # from R/01_prepare.R
+
+model_vars <- c("low3", "gender", "age", "econ", "edu", "region", "language", "living")
+dy  <- dplyr::filter(d, !is.na(y))
+dcc <- tidyr::drop_na(d, dplyr::all_of(model_vars))           # same rows the models use
+overall_low3 <- mean(dy$low3)
+
+col_main <- "#2a78d6"; col_alt <- "#eb6834"; col_ink <- "#52514e"
+theme_eda <- ggplot2::theme_minimal(base_size = 10) +
+  ggplot2::theme(panel.grid.minor = ggplot2::element_blank(),
+                 strip.text = ggplot2::element_text(face = "bold", hjust = 0),
+                 legend.position = "top")
+# 90 % interval for a raw share: Beta(1 + k, 1 + n - k), uniform prior, no pooling
+beta_ci <- function(k, n, p = c(0.05, 0.95))
+  tibble(lo = qbeta(p[1], 1 + k, 1 + n - k), hi = qbeta(p[2], 1 + k, 1 + n - k))
 ```
 
-# Models
+## Source and collection
 
-We develop a sequence of models of increasing complexity for the binary outcome
+We use the Citizen's Pulse 1/2025 survey [@fsd3991], conducted by Statistics Finland for
+the Prime Minister's Office in April 2025, just before the regional and municipal
+elections. The respondents were drawn from Labour Force Survey participants aged 15–74
+who had agreed to be contacted again, and answered by web or SMS (response rate 39 %).
+The data set has $N = `r nrow(d)`$ respondents and 72 variables.
+
+Statistics Finland and the Prime Minister's Office publish survey-weighted percentage
+tables of each round. Our analysis differs in that it models individual responses,
+adjusts for several covariates at once, partially pools the regions, and reports
+posterior uncertainty for every quantity.
+
+## Outcome
+
+The outcome is trust in the government (`q11k`), answered on a scale from 1 ("no trust
+at all") to 10 ("full trust"). `r nrow(dy)` respondents answered it. The answers are
+not normally distributed: the mode is at 8, but there is also a separate lump at 1
+(@fig-outcome). We therefore model the binary event of **very low trust**,
+$y_i = \texttt{low3}_i = \mathbb{1}(\texttt{q11k}_i \le 3)$, which holds for
+`r sum(dy$low3)` respondents (`r sprintf("%.1f", 100 * overall_low3)` %).
+
+```{r}
+#| label: fig-outcome
+#| fig-cap: "Distribution of trust in the government. Shaded: the low-trust event (q11k ≤ 3). Orange bars apply the survey weight 'paino.'"
+#| fig-width: 7
+#| fig-height: 3.2
+dy |>
+  group_by(y) |>
+  summarise(n = n(), w = sum(paino), .groups = "drop") |>
+  mutate(sample = n / sum(n), weighted = w / sum(w)) |>
+  pivot_longer(c(sample, weighted), names_to = "type", values_to = "share") |>
+  ggplot(aes(y, share, fill = type)) +
+  annotate("rect", xmin = 0.5, xmax = 3.5, ymin = -Inf, ymax = Inf, fill = "grey92") +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  scale_fill_manual(values = c(sample = col_main, weighted = col_alt), name = NULL,
+                    labels = c("sample", "weighted with paino")) +
+  scale_x_continuous(breaks = 1:10) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(c(0, 0.05))) +
+  labs(x = "trust in the government (1-10)", y = "share of respondents") +
+  theme_eda
+```
+
+## Covariates (should the modeling decision be explained here or not?)
+
+All covariates are categorical and enter the models as factors:
+
+- **gender** (man, woman, other)
+- **age group** (12 five-year bands, 15–19 to 70–74)
+- **household economic situation** (wealthy, well off, middle, low income). This is ordered, so M3 uses a monotonic effect for it.
+- **education** (basic, upper secondary, lower tertiary, higher tertiary, other)
+- **answer language** (Finnish, Swedish, English)
+- **household type** (alone, with family, with others)
+- **region** (18 regions), which is the grouping factor in M2 and M3
+
+The other trust items (police, defence forces, EU and so on) and the remaining attitude
+questions were not used as covariates. They are measured at the same time as the
+outcome and partly reflect the same distrust, so including them would explain away the
+effects we want to estimate.
+
+@fig-covariates shows the raw low-trust share by covariate. Household economy has the
+clearest gradient, from 7 % among the wealthy to 32 % among low-income households. Age
+is not monotonic: the share peaks at 25–29 and is lowest at both ends. Respondents
+answering in English or Swedish report low trust less often than those answering in
+Finnish.
+
+```{r}
+#| label: fig-covariates
+#| fig-cap: "Share with very low trust (q11k ≤ 3) by covariate. Point = raw share, line = 90 % interval from Beta(1 + k, 1 + n − k). Dashed line = overall share."
+#| fig-width: 8
+#| fig-height: 6.5
+cands <- c(gender = "Gender", age = "Age group", econ5 = "Household economy",
+           edu = "Education", language = "Answer language", living = "Lives with")
+purrr::imap_dfr(cands, function(lab, v) {
+  dy |>
+    mutate(ord = as.integer(factor(.data[[v]])), level = as.character(.data[[v]])) |>
+    filter(!is.na(level)) |>
+    group_by(ord, level) |>
+    summarise(n = n(), k = sum(low3), .groups = "drop") |>
+    mutate(covariate = lab)
+}) |>
+  mutate(share = k / n, beta_ci(k, n),
+         covariate = factor(covariate, cands)) |>
+  arrange(covariate, ord) |>
+  mutate(label = fct_inorder(paste(covariate, paste0(level, " (", n, ")"), sep = "||"))) |>
+  ggplot(aes(share, fct_rev(label))) +
+  geom_vline(xintercept = overall_low3, colour = "grey60", linetype = 2) +
+  geom_linerange(aes(xmin = lo, xmax = hi), colour = col_main, linewidth = 0.7) +
+  geom_point(colour = col_main, size = 1.8) +
+  facet_wrap(~covariate, scales = "free_y", ncol = 2) +
+  scale_y_discrete(labels = function(x) sub(".*\\|\\|", "", x)) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = NULL, y = NULL) +
+  theme_eda
+```
+
+Regions differ a lot in size, from Uusimaa (`r sum(d$region == "Uusimaa")` respondents)
+down to Keski-Pohjanmaa (`r sum(d$region == "Keski-Pohjanmaa")`). The raw shares range
+from about 6 % to 31 %, but the intervals for small regions are very wide
+(@fig-region). This is the main motivation for partially pooling the regions in M2 and
+M3.
+
+```{r}
+#| label: fig-region
+#| fig-cap: "Low-trust share by region without pooling, ordered by sample size (n in brackets). Line = 90 % interval from Beta(1 + k, 1 + n − k)."
+#| fig-width: 7
+#| fig-height: 4.5
+dy |>
+  group_by(region) |>
+  summarise(n = n(), k = sum(low3), .groups = "drop") |>
+  mutate(share = k / n, beta_ci(k, n)) |>
+  ggplot(aes(share, fct_reorder(paste0(region, " (", n, ")"), n))) +
+  geom_vline(xintercept = overall_low3, colour = "grey60", linetype = 2) +
+  geom_linerange(aes(xmin = lo, xmax = hi), colour = col_main, linewidth = 0.7) +
+  geom_point(colour = col_main, size = 1.8) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "share with q11k ≤ 3", y = NULL) +
+  theme_eda
+```
+
+## Survey weights
+
+The data include a survey weight `paino` (range `r round(min(d$paino))`–`r round(max(d$paino))`)
+that sums to `r format(round(sum(d$paino)), big.mark = " ")`, the population aged 15–74.
+The weights correct for unequal response between groups and were calibrated on gender,
+region, age group and education. All four of these are covariates in our models, so we
+fit the models without weights. The weights barely change the outcome: the low-trust
+share is `r sprintf("%.1f", 100 * overall_low3)` % unweighted and
+`r sprintf("%.1f", 100 * weighted.mean(dy$low3, dy$paino))` % weighted (@fig-outcome).
+
+## Missing data
+
+Item non-response is low. The outcome is missing for `r sum(is.na(d$y))` respondents
+(`r sprintf("%.1f", 100 * mean(is.na(d$y)))` %). "Can't say" answers on household economy
+were set to missing rather than placed in a middle category. We use complete cases,
+which keeps `r nrow(dcc)` of `r nrow(d)` respondents and drops `r nrow(d) - nrow(dcc)`
+(`r sprintf("%.1f", 100 * (1 - nrow(dcc) / nrow(d)))` %; @tbl-missing). The respondents
+who were dropped are over-represented in the youngest age band, among people with basic
+education and among English-language respondents. All of these are covariates in the
+models, so treating the outcome as missing at random given the covariates is reasonable.
+The "can't say" group on household economy has the same low-trust share as everyone
+else, so it is not a hidden low-trust group.
+
+```{r}
+#| label: tbl-missing
+#| tbl-cap: "Missing values in the model variables."
+labels <- c(low3 = "Trust in government (outcome)", gender = "Gender", age = "Age group",
+            econ = "Household economy", edu = "Education", region = "Region",
+            language = "Answer language", living = "Household type")
+reason <- c(low3 = "item non-response", econ = "\"can't say\"",
+            edu = "item non-response", living = "item non-response")
+tibble(var = model_vars,
+       Variable = labels[model_vars],
+       Missing = sapply(model_vars, function(v) sum(is.na(d[[v]]))),
+       Reason = ifelse(var %in% names(reason), reason[var], "")) |>
+  mutate(`%` = 100 * Missing / nrow(d)) |>
+  select(Variable, Missing, `%`, Reason) |>
+  knitr::kable(digits = 1)
+```
+
+# Models (use only alpha, beta and f_subscripts in formulas!)
+
+Every model we consider is a logistic regression for the binary outcome
 $y_i = \texttt{low3}_i \in \{0, 1\}$, which indicates whether respondent $i$
-reports low institutional trust (k <=3 on the ordinal scale). (All models share a common logistic-regression
-backbone and the same set of socio-demographic covariates -> could change?); later models extend
-the baseline with hierarchical, monotonic, and smooth structure. Each model is
-presented and motivated below in their own blocks.
-
-| Model | Specification | Type |
-|:-----:|:--------------|:-----|
-| **M1** | `low3 ~ age + econ5 + edu + language + living` | Non-hierarchical logistic regression |
-| *M2* | *(to be documented)* | *Hierarchical (varying intercept)* |
-| *...* | *(to be documented)* | *...* |
-
-: Overview of the candidate models. {#tbl-models tbl-colwidths="[12,55,33]"}
+reports low institutional trust ($k \le 3$ on the $1$--$10$ scale). Each model
+predicts the log-odds of low trust from a set of respondent covariates and
+shares the same Bernoulli-logit backbone; the models differ only in which
+covariates enter and how (fixed, hierarchical, monotonic, or smooth). For lack
+of specific domain knowledge we use the same family of common, weakly
+informative priors throughout. The baseline (M1) is documented in full below
+and acts as the template; later models follow the same structure, with a
+dedicated model comparison and prior sensitivity analysis collected at the end.
+Rather than tabulating every candidate up front, we introduce the models as a
+narrative; each one is motivated by what the previous model leaves unexplained.
 
 ## Baseline logistic regression {#sec-m1}
 
 The baseline model is a non-hierarchical Bernoulli logistic regression that
-explains low trust through all available categorical covariates (kept rather
-than preselected without a substantive reason): age group (`age`), economic
-situation (`econ5`), education level (`edu`), answer language (`language`), and
-household/family situation (`living`). It serves as the reference against which
-all later, more flexible models are compared.
+explains low trust through all available respondent covariates; gender
+(`gender`), age group (`age`), economic situation (`econ_f`), education level
+(`edu`), answer language (`language`), and household/family situation
+(`living`). It serves as the reference against which all later, more flexible
+models are compared.
 
 **Model.** For respondent $i = 1, \dots, n$,
 $$
@@ -131,8 +300,8 @@ y_i &\sim \operatorname{Bernoulli}(p_i), \\
 $$
 
 where $\mathbf{x}_i$ is the vector of dummy-coded indicators for the levels of
-`age`, `econ5`, `edu`, `language`, and `living` (reference levels absorbed into
-the intercept),
+`gender`, `age`, `econ_f`, `edu`, `language`, and `living` (reference levels
+absorbed into the intercept),
 $\alpha$ is the intercept on the log-odds scale, and $\boldsymbol{\beta}$ the
 vector of covariate coefficients.
 
@@ -142,10 +311,11 @@ $$
 \beta_j \sim \mathcal{N}(0, 1^2).
 $$
 
-These priors are weakly informative on the log-odds scale: the $\beta_j$ keep
+These priors are weakly informative on the log-odds scale; the $\beta_j$ keep
 individual covariate effects within a plausible range (a shift of a few units in
 log-odds), while the wider intercept prior allows for a broad baseline
-prevalence of low trust.
+prevalence of low trust. In the absence of strong domain knowledge they are
+common default choices; their influence is checked in [Prior sensitivity].
 
 ```{r}
 #| label: priors-m1
@@ -160,39 +330,56 @@ pr_base <- c(
 
 Using the shared sampler settings (see [Inference details]), model 1 mixes well,
 with no divergent transitions and $\hat{R}$ and effective sample sizes within
-acceptable bounds across all parameters (max $\hat{R}$ of 1.004 and min effective sample sizes of 1236 as bulk and 2125 as tail).
+acceptable bounds across all parameters. The worst-case diagnostics are in @tbl-convergence (appendix).
 
-### Marginal posteriors {#sec-m1-coef}
+### Marginal posteriors (note the uncertainty -> goal of this analysis) {#sec-m1-coef}
 
-@fig-m1-coef shows the conditional covariate effects on the probability
-scale (left) and the marginal coefficient posteriors as log-odds intervals
-(right), which exponentiate to odds ratios.
+@fig-m1-coef shows the average predicted probability of low trust across the
+levels of each covariate, averaged over the observed distribution of all other
+covariates. Each point here is the population-average $P(k \le 3)$ that would be expected if
+everyone in the sample had that level, which helps answer "who holds low trust". We base the model interpretation on these; the corresponding coefficient intervals on the log-odds scale are in @fig-app-m1-coef.
 
 ```{r}
 #| label: fig-m1-coef
-#| fig-cap: "Marginal posteriors for model 1."
-#| fig-subcap:
-#|   - "Conditional effects (probability scale)"
-#|   - "Coefficient intervals (log-odds)"
-#| layout-ncol: 2
-#| eval: !expr all(file.exists(here::here("output", "m1", c("coef_conditional.png", "coef_intervals.png"))))
-knitr::include_graphics(file.path(res_m1, c("coef_conditional.png", "coef_intervals.png")))
+#| fig-cap: "Model 1: population-average predicted probability of low trust (k <= 3) by covariate, marginalized over all other covariates (95% CrI; dashed line = overall sample rate)."
+#| out-width: 100%
+#| eval: !expr file.exists(here::here("output", "m1", "coef_avg_predictions.png"))
+knitr::include_graphics(file.path(res_m1, "coef_avg_predictions.png"))
 ```
 
-The marginal posterior effects indicate ... (this is relevant for the problem!)
+Economic status seems to be the clearest driver; the low-income group has an average predicted low-trust probability of about 31%, well above the overall sample rate (~19%, dashed line), while the well-off (~9%) and wealthy (~8%) sit clearly below it, and the middle group within the baseline (~18%). Age groups draw an inverted U, rising from the youngest and oldest respondents to a peak at 25-29 (~31%) before declining again; the very youngest (15-19, ~10%) and oldest (70-74, ~9%) groups are lowest, though their intervals are wide. Education, living situation, and language shift the averaged probability only little; more education trends towards slightly lower low trust (higher tertiary ~14% vs upper secondary ~23%), living alone or with others is marginally higher than living with family, and non-Finnish speakers trend lower (English ~7%, Swedish ~13% vs Finnish ~19%), though all of these overlap substantially with the baseline. Finally, the `other` gender category has a very high averaged probability (~67%) but with an extremely wide credible interval, reflecting how few such respondents there are.
 
 ### Posterior predictive check {#sec-m1-ppc}
 
 As the outcome is binary, we assess fit with a PAV-adjusted calibration plot
-drawn from the LOO predictive distribution (@fig-m1-ppc): predicted
-probabilities should track observed frequencies along the diagonal.
+drawn from the LOO predictive distribution (@fig-m1-ppc) (https://journals.aau.dk/index.php/jovi/article/view/11478); predicted
+probabilities should track observed frequencies along the diagonal. Calibration
+is good at the lower predicted probabilities, where most respondents lie, but
+veers away from the diagonal towards the higher predicted probabilities, where
+observations are sparse.
 
 ```{r}
 #| label: fig-m1-ppc
-#| fig-cap: "PAV-adjusted LOO predictive calibration for model 1. The calibration curve stays within the consistency bands, indicating good calibration ..."
+#| fig-cap: "PAV-adjusted LOO predictive calibration for model 1. The curve tracks the diagonal at low predicted probabilities but drifts off at the higher, data-sparse end."
 #| out-width: 65%
 #| eval: !expr file.exists(here::here("output", "m1", "ppc_calibration.png"))
 knitr::include_graphics(file.path(res_m1, "ppc_calibration.png"))
+```
+
+Because the research question concerns *where* trust is low, we also compare the
+observed and LOO-predicted mean low-trust share within each region
+(@fig-m1-ppc-region). The grouped PPC shows, per region, the observed mean
+(dark line) against the distribution of replicated means (histogram), so a line
+in the bulk mass indicates a well-recovered regional mean. Model 1 has complete pooling, so every region is pulled toward the overall rate; as a result low-trust regions are over-predicted and
+high-trust regions under-predicted, revealing the unmodeled between-region
+variation that motivates model 2.
+
+```{r}
+#| label: fig-m1-ppc-region
+#| fig-cap: "Observed vs. LOO-predicted mean low-trust share per region for model 1."
+#| out-width: 90%
+#| eval: !expr file.exists(here::here("output", "m1", "ppc_region.png"))
+knitr::include_graphics(file.path(res_m1, "ppc_region.png"))
 ```
 
 ### Prior sensitivity {#sec-m1-psens}
@@ -200,45 +387,247 @@ knitr::include_graphics(file.path(res_m1, "ppc_calibration.png"))
 With weakly informative priors and over 2000 observations, power-scaling
 [@priorsense] shows negligible prior sensitivity, so the full diagnostic table
 is omitted. A summary of the prior sensitivity testing across all models is
-given in [Prior sensitivity analysis]. <!-- TODO: add cross-model summary -->
+given in [Prior sensitivity analysis].
 
 ### Predictive performance {#sec-m1-loo}
 
-PSIS-LOO provides the out-of-sample baseline for model 1; `elpd_loo` of -958.07 (standard error of 27.05), and these with its SE feed the model comparison in [Model comparison].
+PSIS-LOO provides the out-of-sample baseline for model 1: `elpd_loo` of $-958.07$
+(standard error $27.05$), which together with its SE feeds the model comparison
+in [Model comparison].
+
+## Region intercept {#sec-m2}
+
+The first model assumed full pooling of the low trust proportions across all Finnish regions. Clearly, this is a faulty assumption with between-region variation present in (@fig-m1-ppc-region), and considering the research question of determining low-trust groups, model 2 extends the baseline with a region-level varying intercept, letting the baseline log-odds of low trust differ by region while pooling information across regions (partial pooling).
+
+**Model.** For respondent $i$ in region $r[i] \in \{1, \dots, 18\}$,
+$$
+\begin{aligned}
+y_i &\sim \operatorname{Bernoulli}(p_i), \\
+\operatorname{logit}(p_i) &= \alpha + \mathbf{x}_i^{\top}\boldsymbol{\beta}
+  + u_{r[i]}, \\
+u_r &\sim \mathcal{N}(0, \sigma_{\text{region}}^2),
+\end{aligned}
+$$
+with $\mathbf{x}_i$ and $\boldsymbol{\beta}$ as in model 1 and $u_r$ the region
+intercepts.
+
+**Priors (weakly informative).**
+$$
+\alpha \sim \mathcal{N}(0, 2^2), \quad
+\beta_j \sim \mathcal{N}(0, 1^2), \quad
+\sigma_{\text{region}} \sim \operatorname{Exponential}(1).
+$$
+
+The fixed-effect priors are unchanged from model 1. The
+$\operatorname{Exponential}(1)$ prior on the between-region standard deviation
+$\sigma_{\text{region}}$ is weakly informative and constrained to be positive;
+it favours modest regional differences (a standard deviation of roughly one on
+the log-odds scale).
+
+```{r}
+#| label: priors-m2
+#| eval: false
+pr_re <- c(pr_base, prior(exponential(1), class = "sd"))
+```
+
+### Convergence {#sec-m2-conv}
+
+Under the shared sampler settings, model 2 needed a higher `adapt_delta` (0.95)
+to remove a single divergent transition seen with the default; after this it
+mixes well. The worst-case diagnostics are in @tbl-convergence (appendix).
+
+### Marginal posteriors {#sec-m2-coef}
+
+@fig-m2-coef shows the average predicted probability of low trust by covariate
+level (marginalized over all other covariates, as for model 1); the region
+intercepts after partial pooling are in @fig-app-m2-region, and the log-odds
+coefficient intervals in @fig-app-m2-coef.
+
+```{r}
+#| label: fig-m2-coef
+#| fig-cap: "Model 2: population-average predicted probability of low trust (k <= 3) by covariate, marginalized over all other covariates (95% CrI; dashed line = overall sample rate)."
+#| out-width: 100%
+#| eval: !expr file.exists(here::here("output", "m2", "coef_avg_predictions.png"))
+knitr::include_graphics(here::here("output", "m2", "coef_avg_predictions.png"))
+```
+Relative to model 1, the covariate effects are unchanged. Economic situation still shows most differences in the respondents yet identical to model 1. Education, living situation, and language exhibit the least change in probability of low trust. Considering the partial pooling modeling decision, @fig-app-m2-region indicates small but meaningful heterogeneity within different geographical regions. Most region intercepts cluster around zero, consistent with the modest between-region standard deviation ($\sigma_{\text{region}} \approx 0.32$ on the log-odds scale), so after partial pooling the majority of regions are not distinguishable from the national baseline. A handful, however, keep almost all of their posterior mass on one side of zero; Etelä-Savo and Kymenlaakso (applying the sigmoid; each about $13\%$ on the probability scale compared to the national $\approx 18.5\%$) sit clearly below the baseline, with almost all their mass negative, indicating a lower low-trust share (more trust) than the country as a whole, while Uusimaa (about $20\%$ on the probability scale) sits on the other side, with most of its mass positive and a slightly elevated low-trust share. Being the largest region (727 of 2079 respondents), its effect is also the most precisely identified. The remaining regions stand out less because they are small; with only a few dozen respondents their intercepts are weakly identified and are correspondingly pooled heavily toward the baseline. The stand-out regions are exactly the ones that first model mispredicted (complete pooling), so the varying intercept is now absorbing that residual regional signal.
+
+### Posterior predictive check {#sec-m2-ppc}
+
+As for model 1 we use a PAV-adjusted LOO calibration plot (@fig-m2-ppc) and the
+observed vs. LOO-predicted low-trust share per region (@fig-m2-ppc-region),
+which is the quantity the analysis ultimately targets.
+
+```{r}
+#| label: fig-m2-ppc
+#| fig-cap: "PAV-adjusted LOO predictive calibration for model 2."
+#| out-width: 65%
+#| eval: !expr file.exists(here::here("output", "m2", "ppc_calibration.png"))
+knitr::include_graphics(here::here("output", "m2", "ppc_calibration.png"))
+```
+
+```{r}
+#| label: fig-m2-ppc-region
+#| fig-cap: "Observed vs. LOO-predicted mean low-trust share per region for model 2."
+#| out-width: 90%
+#| eval: !expr file.exists(here::here("output", "m2", "ppc_region.png"))
+knitr::include_graphics(here::here("output", "m2", "ppc_region.png"))
+```
+The grouped PPC (@fig-m2-ppc-region) is where model 2 improves; the region
+intercept pulls each region's predicted mean toward its own data, so the
+observed lines for Kymenlaakso and Etelä-Savo (@sec-m2-coef) now sit in the bulk
+rather than the tail (as in the first model). The overall calibration
+curve (@fig-m2-ppc) is essentially unchanged (good at the lower
+probabilities where most respondents lie), as expected, since adding a small
+region intercept barely alters the pooled probability ordering that calibration
+assesses. The gain is thus specific to per-region true probability recovery, the quantity the
+analysis targets.
+
+### Prior sensitivity {#sec-m2-psens}
+
+As for model 1, power-scaling [@priorsense] shows negligible prior sensitivity
+given the weakly informative priors and sample size; in particular
+$\sigma_{\text{region}}$ is robust, its posterior mean shifting by at most
+$\approx 0.2$ posterior standard deviation when the prior scale is halved or doubled (see
+[Prior sensitivity analysis]).
+
+### Predictive performance {#sec-m2-loo}
+
+The pairwise LOO gain of model 2 over model 1 ($\text{elpd\_diff} \approx 3.2$)
+is smaller than its standard error ($\approx 4.2$), so LOO cannot distinguish the
+two out-of-sample. The regional signal is confined to a few regions, so it
+hardly moves an aggregate score even as it clearly improves the per-region
+calibration above. Therefore, the region intercept is justified on the targeted
+quantity, not on aggregate ELPD. Full comparison in [Model comparison].
+
+## Smooth age and monotonic income {#sec-m3}
+
+Model 3 keeps model 2's region intercept but replaces two covariates with more
+flexible forms; a spline function of age (inverted U) and a monotonic
+effect of the ordered income variable, so that income is constrained to act in a
+consistent direction without assuming equal spacing between its levels. This relaxes the previous models'
+dummy-structure where the conditional effects suggest clear structure. Smoothing and monotonic growth over these covariates
+(respectively) aim to improve the model's interpretability. 
+
+**Model.** For respondent $i$ in region $r[i]$,
+$$
+\begin{aligned}
+y_i &\sim \operatorname{Bernoulli}(p_i), \\
+\operatorname{logit}(p_i) &= \alpha + f_{\text{age}}(\text{age}_i)
+  + b_{\text{econ}}\,\operatorname{mo}(\text{econ}_i; \boldsymbol{\zeta})
+  + \mathbf{x}_i^{\top}\boldsymbol{\beta} + u_{r[i]}, \\
+u_r &\sim \mathcal{N}(0, \sigma_{\text{region}}^2),
+\end{aligned}
+$$
+where $f_{\text{age}}$ is a regression spline with smoothness scale
+$\sigma_s$, $\operatorname{mo}(\cdot; \boldsymbol{\zeta})$ is a monotonic
+transform of the ordered income level with simplex $\boldsymbol{\zeta}$, and
+$\mathbf{x}_i$ now holds the remaining dummy covariates (`gender`, `edu`,
+`language`, `living`).
+
+**Priors (weakly informative).**
+$$
+\sigma_s \sim \mathcal{N}^{+}(0, 1), \qquad
+\boldsymbol{\zeta} \sim \operatorname{Dirichlet}(\mathbf{1}),
+$$
+in addition to the model 2 priors on $\alpha$, $\boldsymbol{\beta}$,
+$b_{\text{econ}}$, and $\sigma_{\text{region}}$. The half-normal prior on the
+spline scale $\sigma_s$ keeps the age curve smooth unless the data pull it away,
+and the symmetric $\operatorname{Dirichlet}(\mathbf{1})$ is a uniform prior over
+the monotonic increments (the only proper prior brms provides for `mo()`).
+
+### Convergence {#sec-m3-conv}
+
+Under the shared sampler settings model 3 mixes well; the worst-case diagnostics
+are in @tbl-convergence (appendix).
+
+### Marginal posteriors {#sec-m3-coef}
+
+@fig-m3-coef shows the average predictions by covariate (marginalized over all
+other covariates, as for models 1-2), including the smooth age curve and the
+monotonic income effect; region intercepts are in @fig-app-m3-region and the
+log-odds coefficient intervals in @fig-app-m3-coef.
+
+```{r}
+#| label: fig-m3-coef
+#| fig-cap: "Model 3: population-average predicted probability of low trust (k <= 3) by covariate, with the smooth age curve and monotonic income effect (95% CrI; dashed line = overall sample rate)."
+#| out-width: 100%
+#| eval: !expr file.exists(here::here("output", "m3", "coef_avg_predictions.png"))
+knitr::include_graphics(here::here("output", "m3", "coef_avg_predictions.png"))
+```
+
+As expected, model 3 retains essentially the same average predictions for the
+dummy covariates as the previous models. The smooth age curve makes the inverted-U
+trend very clear; low-trust probability peaks at the 25-29 age group ($\approx
+24\%$) and trends down towards both ends, reaching its lowest at 70-74 ($\approx
+10\%$) and 15-19 ($\approx 12\%$). The monotonic income trend is likewise
+apparent, with low-trust probability highest for low-income respondents
+($\approx 31\%$) and decreasing steadily through middle ($\approx 18\%$) to the
+well-off ($\approx 9\%$) and wealthy ($\approx 7\%$). In terms of interpretability
+and parsimony, the modeling choice here preserves the story of the previous
+models more cleanly, capturing the two previously identified trends with
+fewer parameters.
+
+### Posterior predictive check {#sec-m3-ppc}
+
+As before, a PAV-adjusted LOO calibration plot (@fig-m3-ppc) and the per-region
+low-trust share (@fig-m3-ppc-region).
+
+```{r}
+#| label: fig-m3-ppc
+#| fig-cap: "PAV-adjusted LOO predictive calibration for model 3."
+#| out-width: 65%
+#| eval: !expr file.exists(here::here("output", "m3", "ppc_calibration.png"))
+knitr::include_graphics(here::here("output", "m3", "ppc_calibration.png"))
+```
+
+```{r}
+#| label: fig-m3-ppc-region
+#| fig-cap: "Observed vs. LOO-predicted mean low-trust share per region for model 3."
+#| out-width: 90%
+#| eval: !expr file.exists(here::here("output", "m3", "ppc_region.png"))
+knitr::include_graphics(here::here("output", "m3", "ppc_region.png"))
+```
+
+The PAV-adjusted calibration (@fig-m3-ppc) and per-region recovery
+(@fig-m3-ppc-region) are essentially unchanged from model 2; the spline and
+monotonic terms re-express the age and income effects more compactly but do not
+materially improve overall calibration.
+
+### Prior sensitivity {#sec-m3-psens}
+
+Power-scaling [@priorsense] shows the substantive quantities (the monotonic
+income trend, the age curve, and $\sigma_{\text{region}}$) are insensitive to the
+priors. The only noticeable sensitivity is in weakly-identified parameters, the
+spline smoothness scale and the sparse gender/language categories, which is
+expected and does not affect the conclusions; see [Prior sensitivity analysis].
+
+### Predictive performance {#sec-m3-loo}
+
+Model 3's LOO `elpd` is almost exactly equal to model 2's
+($\text{elpd\_diff} \approx 1.2$, within its SE), so the added flexibility
+neither helps nor hurts out-of-sample predictive performance. However,
+the effective number of parameters drops, so model 3 matches model 2's performance with a
+simpler, more interpretable structure. Full comparison in [Model comparison].
 
 # Priors
 
-Proper priors for every parameter, with a justification (weakly informative or
-informative). List any default priors left unchanged; note that brms uses flat
-priors for regression coefficients by default. The per-model priors are stated
-alongside each model in the [Models](#sec-m1) section.
+Restate the weakly informativity of the used priors, all priors mentioned in the model sections -> no unset priors?
 
 # Model code
 
-Appendix.
-
-```{r}
-#| label: fit-models
-#| eval: false
-m1 <- brm(y ~ x, data = d, prior = priors_m1,
-          chains = 4, iter = 2000, warmup = 1000, seed = 2026,
-          file = file.path(fit_dir, "m1"))
-m2 <- brm(y ~ x + (1 | group), data = d, prior = priors_m2,
-          chains = 4, iter = 2000, warmup = 1000, seed = 2026,
-          file = file.path(fit_dir, "m2"))
-```
+Add a section for the model code in the appendix, refer to this!
 
 # Inference details
 
-Every model is fit in brms with Stan's dynamic HMC (NUTS): four chains of 2000
+Every model is fit in brms with Stan's dynamic HMC (NUTS) with four chains of 2000
 iterations each, the first 1000 discarded as warmup, with the seed fixed for
-reproducibility. Per-model convergence, predictive, and sensitivity
-results are reported within each model's subsection, as merged above for M1.
+reproducibility. -> Illuminate "the sampling command used"
 
 # Convergence diagnostics
 
 We monitor $\hat{R}$, bulk-ESS, and tail-ESS for every parameter and check for
-divergent transitions. Summaries are reported per model (e.g. @sec-m1-conv),
+divergent transitions. Summaries are reported per model,
 where we also flag any problems and the reparameterisations used to fix them.
 
 # Posterior predictive checks
@@ -247,26 +636,85 @@ Because the outcome is binary, we use PAV-adjusted calibration drawn from the
 LOO predictive distribution rather than density overlays. Each model's check is
 shown in its subsection (e.g. @sec-m1-ppc).
 
-# Prior sensitivity analysis
+# Prior sensitivity analysis (add to this, all else refers to it!)
 
 We use power-scaling [@priorsense] to detect prior/likelihood conflict and
 prior-driven posteriors. Results are reported per model (e.g. @sec-m1-psens).
 
 # Model comparison
 
-PSIS-LOO with uncertainty, plus practical measures where relevant. State the
-preferred model and why.
+We compare all three candidate models alongside an intercept-only reference
+model (M0) using PSIS-LOO-CV (@tbl-loo).
 
 ```{r}
-#| label: loo
-#| eval: false
-loo_compare(loo(m1), loo(m2))
+#| label: tbl-loo
+#| tbl-cap: "PSIS-LOO comparison, best model first. elpd_diff and se_diff are relative to the best model; p_loo is the effective number of parameters. AUC and Brier score are computed from the LOO predictive probabilities (SE about 0.015 for AUC and 0.005 for Brier; paired Brier differences between m1--m3 have SE below 0.001). m0 predicts the same probability for everyone, so its AUC is 0.5 by definition."
+#| eval: !expr all(file.exists(here::here("output", c("loo_compare.csv", "practical.csv"))))
+f <- function(x, d) formatC(x, format = "f", digits = d)
+read.csv(here::here("output", "loo_compare.csv")) |>
+  dplyr::left_join(read.csv(here::here("output", "practical.csv")), by = "model") |>
+  dplyr::transmute(
+    Model     = model,
+    elpd_loo  = f(elpd_loo, 1),
+    se_elpd   = f(se_elpd_loo, 1),
+    elpd_diff = f(elpd_diff, 1),
+    se_diff   = f(se_diff, 1),
+    p_loo     = f(p_loo, 1),
+    AUC       = f(auc, 2),
+    Brier     = f(brier, 3)
+  ) |>
+  knitr::kable(align = "lrrrrrrr", row.names = FALSE)
 ```
+
+## PSIS-LOO-CV comparison
+
+All covariate models (m1–m3) substantially
+outperform the intercept-only reference m0 ($\Delta\text{elpd} \approx 64\text{--}68$,
+$\text{SE} \approx 12$), indicating that demographic and socioeconomic factors
+carry clear predictive signal for low institutional trust. Among the three
+candidate models, m3 ranks highest, followed closely by m2
+($\Delta\text{elpd} = -1.4$, $\text{SE} = 3.1$) and m1
+($\Delta\text{elpd} = -4.5$, $\text{SE} = 4.1$). Because these pairwise
+differences are smaller than or comparable to their standard errors, PSIS-LOO
+cannot reliably distinguish between m1, m2, and m3 in terms of aggregate
+out-of-sample predictive accuracy. However, m3 achieves this performance with a
+noticeably lower effective number of parameters ($p_{\text{loo}} = 24.4$) than
+m2 ($p_{\text{loo}} = 31.3$), showing that replacing unconstrained age and
+income dummies with a smooth spline and a monotonic term regularizes the model
+effectively.
+
+## Practical predictive performance
+
+Because low institutional trust is
+relatively rare (~19% prevalence), raw classification accuracy is
+uninformative (predicting zero for everyone yields ~81% accuracy). We therefore
+evaluate out-of-sample discrimination and probabilistic accuracy using
+LOO-based AUC and Brier score. All three covariate models achieve similar
+moderate discrimination (AUC $\approx$ 0.68) and improve the Brier score over
+m0 (0.141 vs. 0.151), with practically no differences among m1–m3. In
+practice, individual-level binary classification is not the goal of this
+study; rather, our objective is to identify which demographic groups and
+regions exhibit elevated low-trust risk. Consequently, group-level calibration
+and regional probability recovery are more relevant to the research question
+than individual classification thresholds.
+
+## Preferred model (remember to include the model interpretability and why it was of consequence in this study)
+
+We select Model 3 as our final model. Although its
+aggregate ELPD is statistically indistinguishable from m1 and m2, it aligns
+best with all modeling objectives; it retains the hierarchical region intercept
+that fixes m1's regional miscalibration (Figures 3 vs. 9), reduces effective
+model complexity compared to m2 ($p_{\text{loo}}$ drops by ~6.9), and
+summarizes the inverted-U age pattern and monotonic income gradient far more
+cleanly and interpretably than separate dummy coefficients.
 
 # Conclusion and discussion
 
-Key findings tied to the research question, limitations, issues met, possible
-improvements, and what the group learned.
+Key findings tied to the research question -> restate the model 3 results above (trends, most significant covariate effects from model 1, 2, 3 marginal interpretations), state whether the Bayesian approach was effective (yes, in incorporates the uncertainty very well into the model, etc), is the research question satisfactorily answered (yes)
+
+Limitations, issues met, possible improvements -> hidden variables, variable multicollinearity, lack of data points for every class, LOSING INFORMATION BY USING A LOGISTIC REGRESSION FOR AN ARBITRARY ORDINAL CUTOFF, inherent (aleatoric) uncertainty always present in survey analysis (answerer bias, etc) -> what else can you think of? Improvements could include a more granual model (Bayesian Ordinal Regression; https://bruno.nicenboim.me/posts/posts/2026-01-09-ordinal-models/index.html)
+
+What was learned -> practical Bayesian workflow from beginning to end (what does it look like going from a research question to a interpretable model), how model decisions (priors, covariates, observation model type) affect the outcome, how different models compare in predictive performance and what does it look like in practice, etc, and above all, actual data analysis and modeling
 
 # Self-reflection
 
@@ -281,27 +729,56 @@ See `docs/ai_disclosure.md`.
 
 # Appendix {.appendix}
 
-## M1 convergence diagnostics {#sec-app-m1-conv}
+## Convergence diagnostics {#sec-app-convergence}
 
 ```{r}
-#| label: tbl-m1-conv
-#| tbl-cap: "M1 convergence summary (worst case over all parameters)."
-#| eval: !expr file.exists(here::here("output", "m1", "summary.rds"))
-readRDS(file.path(res_m1, "summary.rds")) |>
-  dplyr::summarise(
-    `max Rhat`     = max(rhat),
-    `min bulk-ESS` = min(ess_bulk),
-    `min tail-ESS` = min(ess_tail)
-  ) |>
-  knitr::kable(digits = c(3, 0, 0))
+#| label: tbl-convergence
+#| tbl-cap: "Convergence summary for all models: worst-case R-hat and effective sample sizes, with divergence counts."
+#| eval: !expr file.exists(here::here("output", "convergence.csv"))
+read.csv(here::here("output", "convergence.csv"), row.names = 1) |>
+  knitr::kable(digits = c(3, 0, 0, 0))
 ```
 
-## M1 PSIS-LOO estimates {#sec-app-m1-loo}
+## Marginal coefficient intervals (log-odds) {#sec-app-coef}
 
 ```{r}
-#| label: tbl-m1-loo
-#| tbl-cap: "M1 PSIS-LOO estimates with standard errors."
-#| eval: !expr file.exists(here::here("output", "m1", "loo.rds"))
-readRDS(file.path(res_m1, "loo.rds"))$estimates |>
-  knitr::kable(digits = 2)
+#| label: fig-app-m1-coef
+#| fig-cap: "Model 1 coefficient intervals (log-odds)."
+#| out-width: 80%
+#| eval: !expr file.exists(here::here("output", "m1", "coef_intervals.png"))
+knitr::include_graphics(here::here("output", "m1", "coef_intervals.png"))
+```
+
+```{r}
+#| label: fig-app-m2-coef
+#| fig-cap: "Model 2 coefficient intervals (log-odds)."
+#| out-width: 80%
+#| eval: !expr file.exists(here::here("output", "m2", "coef_intervals.png"))
+knitr::include_graphics(here::here("output", "m2", "coef_intervals.png"))
+```
+
+```{r}
+#| label: fig-app-m3-coef
+#| fig-cap: "Model 3 coefficient intervals (log-odds): dummy, monotonic, and spline terms."
+#| out-width: 80%
+#| eval: !expr file.exists(here::here("output", "m3", "coef_intervals.png"))
+knitr::include_graphics(here::here("output", "m3", "coef_intervals.png"))
+```
+
+## Region effects after partial pooling {#sec-app-region}
+
+```{r}
+#| label: fig-app-m2-region
+#| fig-cap: "Model 2 region intercepts (log-odds deviations from the overall intercept)."
+#| out-width: 80%
+#| eval: !expr file.exists(here::here("output", "m2", "region_effects.png"))
+knitr::include_graphics(here::here("output", "m2", "region_effects.png"))
+```
+
+```{r}
+#| label: fig-app-m3-region
+#| fig-cap: "Model 3 region intercepts (log-odds deviations from the overall intercept)."
+#| out-width: 80%
+#| eval: !expr file.exists(here::here("output", "m3", "region_effects.png"))
+knitr::include_graphics(here::here("output", "m3", "region_effects.png"))
 ```
